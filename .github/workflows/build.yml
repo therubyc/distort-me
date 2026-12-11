@@ -1,0 +1,165 @@
+# Distort Me - test builds for Windows, macOS and Linux.
+#
+# Every push and pull request builds the C core + CLI, runs the tests
+# (C and the panel's JavaScript engine) on all three systems, generates the
+# map library and packs the UXP panel (DistortMe.ccx).
+#
+# The Photoshop plug-in (.8bf / .plugin) needs Adobe's Photoshop SDK, which
+# must never be committed here (its license forbids redistribution). The
+# plug-in jobs only run when the SDK is provided through repository secrets,
+# and skip cleanly otherwise. Either:
+#   PS_SDK_REPO  = owner/name of a PRIVATE repo that holds the SDK
+#                  (e.g. folders win/ and mac/, each the unzipped SDK)
+#   PS_SDK_TOKEN = fine-grained token with read access to that repo
+# or:
+#   PS_SDK_WIN_URL / PS_SDK_MAC_URL = direct download links to the SDK zips
+# Only the built binaries are uploaded, never the SDK.
+
+name: Build
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Core + CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          fi
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Collect CLI
+        shell: bash
+        run: |
+          mkdir -p out
+          cp build/distortme build/Release/distortme.exe out/ 2>/dev/null || true
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distortme-cli-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
+
+  panel:
+    name: Panel + map library
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate maps
+        run: |
+          pip install numpy pillow
+          python tools/maps/make_maps.py
+      - name: Pack DistortMe.ccx
+        run: |
+          mkdir -p out
+          cd panel && zip -qr -X ../out/DistortMe.ccx . -x README.md
+          cd .. && ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DistortMe-panel-ccx
+          path: out/DistortMe.ccx
+          if-no-files-found: error
+          compression-level: 0
+
+  plugin:
+    name: Plug-in (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            sdk: win
+          - os: macos-latest
+            sdk: mac
+    env:
+      PS_SDK_REPO: ${{ secrets.PS_SDK_REPO }}
+      PS_SDK_TOKEN: ${{ secrets.PS_SDK_TOKEN }}
+      SDK_URL: ${{ matrix.sdk == 'win' && secrets.PS_SDK_WIN_URL || secrets.PS_SDK_MAC_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for Photoshop SDK
+        id: have
+        shell: bash
+        run: |
+          if [ -n "$PS_SDK_REPO" ] && [ -n "$PS_SDK_TOKEN" ]; then echo "src=repo" >> "$GITHUB_OUTPUT"
+          elif [ -n "$SDK_URL" ]; then echo "src=url" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No Photoshop SDK secrets set - skipping the plug-in build (see .github/workflows/build.yml)."
+          fi
+      - name: Fetch SDK (private repo)
+        if: steps.have.outputs.src == 'repo'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PS_SDK_REPO }}
+          token: ${{ env.PS_SDK_TOKEN }}
+          path: sdk
+      - name: Fetch SDK (download link)
+        if: steps.have.outputs.src == 'url'
+        shell: bash
+        run: |
+          mkdir -p sdk
+          curl -fsSL -o sdk/sdk.zip "$SDK_URL"
+      - name: Locate SDK
+        id: sdk
+        if: steps.have.outputs.src != ''
+        shell: bash
+        run: tools/ci/find-sdk.sh sdk ${{ matrix.sdk }}
+      - name: Build plug-in (Windows)
+        if: steps.sdk.outputs.dir != '' && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DPHOTOSHOP_SDK_DIR="${{ steps.sdk.outputs.dir }}"
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+          mkdir -p out
+          cp build/Release/DistortMe.8bf out/
+      - name: Build plug-in (macOS)
+        if: steps.sdk.outputs.dir != '' && runner.os == 'macOS'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DPHOTOSHOP_SDK_DIR="${{ steps.sdk.outputs.dir }}"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          codesign --force --deep --sign - build/DistortMe.plugin
+          mkdir out
+          # zip keeps the bundle structure and the ad-hoc signature intact
+          ditto -c -k --keepParent build/DistortMe.plugin out/DistortMe.plugin.zip
+      - name: Remove SDK from the runner
+        if: always()
+        shell: bash
+        run: rm -rf sdk
+      - uses: actions/upload-artifact@v4
+        if: steps.sdk.outputs.dir != ''
+        with:
+          name: DistortMe-plugin-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
